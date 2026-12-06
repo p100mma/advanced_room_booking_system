@@ -61,18 +61,18 @@ def test_create_reservation(service):
 
 # to demonstrate github actions fail
 
-def test_designed_to_fail(service):
-    reservation = service.create_reservation(
-        room_id=1,
-        time_slot_id=1,
-        owner_id=1,
-        day=date(2026, 11, 10),
-    )
-
-    assert reservation.id == 2
-    assert reservation.room_id == 1
-    assert reservation.owner_id == 1
-    assert reservation.status == ReservationStatus.ACTIVE
+#def test_designed_to_fail(service):
+#    reservation = service.create_reservation(
+#        room_id=1,
+#        time_slot_id=1,
+#        owner_id=1,
+#        day=date(2026, 11, 10),
+#    )
+#
+#    assert reservation.id == 2
+#    assert reservation.room_id == 1
+#    assert reservation.owner_id == 1
+#    assert reservation.status == ReservationStatus.ACTIVE
 
 
 #passes correctly if RoomUnavailableError is raised
