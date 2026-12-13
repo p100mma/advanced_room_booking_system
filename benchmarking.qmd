@@ -1,0 +1,364 @@
+---
+title: "benchmarking operacji sprawdzania dostępności sali"
+format:
+  html:
+    code-fold: true
+jupyter: python3
+---
+
+
+Interesuje nas wydajność `BookingService.is_available()`  w scenariuszu rosnącej liczby rezerwacji w systemie.
+
+Metoda sprawdza dostępność sali w danym terminie.
+Obecnie, przeszukuje w prostej pętli wyczerpująco każdą rezerwację zapisaną w pamięci i kończy działanie, znajdzie kolidujący termin, w przeciwnym wypadku przeszukuje do końca listy.
+W najgorszym przypadku, musimy zatem przejrzeć wszystkie rezerwacje (termin jest wolny).
+
+Oczekujemy więc liniowego wzrostu czasu wykonania z wraz ze wzrostem danych wejściowych ($O(n)$). 
+Sprawdzimy w praktyce, czy tak faktycznie jest, wielokrotnie powtarzając test sprawdzania dostępności terminu i raportując statystyki. 
+
+
+```{python}
+#| label: import_stuff
+
+
+from datetime import date, time, timedelta 
+from statistics import median #mierzenie czasu i podsumowania
+from timeit import Timer #do właściwego testu 
+
+import pandas as pd
+import matplotlib.pyplot as plt #te dwa do analizy danych i wykresów
+
+from source.reserva_de_habitacion.models import ( #rzeczy do testowania
+    Room,
+    RoomType,
+    TimeSlot,
+    StaffMember,
+    Reservation,
+    ReservationStatus,
+
+)
+
+from source.reserva_de_habitacion.services import BookingService
+
+```
+
+Generujemy rezerwacje tej samej sali, ale w różnych dniach kalendarzowych. Na jeden dzień przypada jedna rezerwacja.
+
+Potem sprawdzimy przypadek `n=100, 1000, 10_000, 100_000` rezerwacji w systemie. 
+
+Według tego schematu, będziemy mieli w systemie rezerwacje na przestrzeni 274 lat, więc nasz test jest bardzo skurpulatny i będziemy mieć pewność, że nasz system będzie mógł z powodzeniem służyć przyszłym pokoleniom.
+To daje ogromne możliwości strategicznego planowania rozkładu zajęć planistom.
+
+To jest nasza funkcja generująca `n` rezerwacji, ostatnia to ta do sprawdzenia:
+
+```{python}
+
+def make_service(n):
+    if n < 1:
+        raise ValueError("n musi być dodatnie")
+
+    base_day = date(2026, 1, 1)
+    target_day = base_day + timedelta(days=n + 1)
+
+    room = Room(
+        id=1,
+        name="Sala 101",
+        capacity=30,
+        type=RoomType.CLASSROOM,
+    )
+
+    time_slots = [
+        TimeSlot(
+            id=1,
+            start_time=time(9, 0),
+            end_time=time(10, 0),
+        ),
+        TimeSlot(
+            id=2,
+            start_time=time(11, 0),
+            end_time=time(12, 0),
+        ),
+    ]
+
+    staff = StaffMember(id=1, name="Veran")
+
+    reservations = [
+        Reservation(
+            id=i + 1,
+            room_id=1,
+            status=ReservationStatus.ACTIVE,
+            time_slot_id=1,
+            day=base_day + timedelta(days=i),
+            owner_id=1,
+        )
+        for i in range(n - 1)
+    ]
+
+    # Ostatnia rezerwacja przypada na sprawdzany dzień.
+    reservations.append(
+        Reservation(
+            id=n,
+            room_id=1,
+            status=ReservationStatus.ACTIVE,
+            time_slot_id=1,
+            day=target_day,
+            owner_id=1,
+        )
+    )
+
+    service = BookingService(
+        rooms=[room],
+        time_slots=time_slots,
+        staff_members=[staff],
+        reservations=reservations,
+    )
+
+    return service, target_day
+
+
+
+```
+
+zanim przetestujemy nasze rzeczy do przetestowania, musimy przetestować nasz test, aby sprawdzić, czy faktycznie przetestuje to, co powinien przetestować.
+
+```{python}
+
+example_service, example_day = make_service(100)
+
+assert len(example_service.reservations) == 100
+
+assert example_service.is_available(
+    room_id=1,
+    time_slot_id=2,
+    day=example_day,
+) is True
+
+print("Testowanie scenariusza testowego zakończono.")
+
+```
+
+
+
+Mierzymy czas wykonania z `timeit`.
+
+Dla każdego $n \in \{ 100, 1000, 10000,50000, 100000 \}:
+
+- od początku tworzymy obiekt usługi rezerwacji.
+
+- do `Timer` wkładamy funkcję anonimowa, która wywołuje tylko metodę `is_available()`.
+
+- powtarzamy `number` razy (wyznaczana liczba potwórzeń dynamicznie przez autorange - dla różnego rozmiaru wejścia $n$, obliczenia będą się wykonywać coraz dłużej. aby ten czas był wystarczająco długi, musimy tą liczbę dobrać indywidualnie do $n$. Całe szczęście nie musimy, do tego jest `autorange`).
+
+- robimy 7  powtórzeń eksperymentu i mierzymy  czas wykonania (dla tego określonego $n$). Czyli całość potwórzeń to 7 x number. 
+
+- z tego wszystkiego zapisujemy medianę czasów wykonania.
+
+
+```{python}
+
+
+sizes = [100, 1_000, 5_000, 10_000, 50_000, 100_000]
+
+results = []
+
+for n in sizes:
+    service, target_day = make_service(n)
+
+    timer = Timer(
+        lambda: service.is_available(
+            room_id=1,
+            time_slot_id=2,
+            day=target_day,
+        )
+    )
+
+    number, _ = timer.autorange() 
+
+    print(f" dla n={n} zrobimy  {number} powtórzeń w jednej serii 7 eksperymentów")
+
+    samples = timer.repeat(
+        repeat=7,
+        number=number,
+    )
+
+    median_seconds = median(samples) / number
+
+    results.append({
+        "reservations": n,
+        "calls_per_series": number,
+        "median_ms": median_seconds * 1_000,
+    })
+
+    print(f" testy dla n={n} odbyto")
+
+results_df = pd.DataFrame(results)
+
+results_df
+
+```
+
+
+Wykres w skali logarytmicznej.
+
+
+Widzimy w tejże skali zależność liniową ze współczynnikiem nachylenia 1. 
+
+Taka zagadka: czy taki kąt nachylenia jest oczekiwany dla teoretycznie liniowego wzrostu?
+
+Mamy wykres zależności czasu od wielkości danych: $t(n)$. 
+Jeśli to faktycznie liniowa zależność, to $t(n)= c \times n$.
+Co będzie jak z$\log$arytmujesz obie strony równania?
+
+A co by było, jakby zależność była kwadratowa: $t(n)= c n^2$, jak powinien wtedy wyglądać taki wykres. A pierwiastkowa $\sqrt{n}$?
+
+
+```{python}
+
+fig, ax = plt.subplots(figsize=(8, 5))
+
+ax.plot(
+    results_df["reservations"],
+    results_df["median_ms"],
+    marker="o",
+)
+
+ax.set_xscale("log")
+ax.set_yscale("log")
+
+ax.set_xlabel("Liczba rezerwacji")
+ax.set_ylabel("Mediana czasu jednego wywołania [ms]")
+ax.set_title("BookingService.is_available() — benchmark")
+
+ax.grid(True, which="both", linestyle=":", alpha=0.6)
+
+plt.show()
+```
+
+
+To samo, ale jawnie pokazujemy logarytmy, łatwiej wyłapać współczynnik prostej:
+
+```{python}
+import numpy as np
+fig, ax = plt.subplots(figsize=(8, 5))
+
+ax.plot(
+    np.log(results_df["reservations"]),
+    np.log(results_df["median_ms"]),
+    marker="o",
+)
+
+
+ax.set_xlabel("log Liczba rezerwacji")
+ax.set_ylabel("log Mediana czasu jednego wywołania [ms]")
+ax.set_title("BookingService.is_available() — benchmark")
+
+ax.grid(True, which="both", linestyle=":", alpha=0.6)
+
+plt.show()
+
+
+```
+
+
+## Zużycie pamięci
+
+To teraz, szanowni, możemy zmierzyć zużycie pamięci przez nasze struktury danych. 
+
+Jendak w naszym przypadku, nie ma to trochę sensu. 
+Oczywiste jest, że jeśli rezerwacja zajmuje `x` miejsca, to 100 000 rezerwacji zajmie ok. `100 000` razy więcej, pomijając część na referencje.
+
+Natomiast przy przeszukiwaniu, nie tworzymy nowych obiektów.
+
+Potencjalny obszar zastosowania to projekt, w którym mamy już bazę danych, wielokrotnie wysyłamy zapytania i pobieramy w danym kroku tylko część danych, sprawdzamy i powtarzamy.
+
+Zatem, jeśli nasza implementacja nie potrzebuje istotnych zasobów w pamięci podręcznej, aby wykonać podstawowe operacje, pomijamy ten fragment.
+
+Przykład testowania algorytmu sortującego `merge sort`. 
+
+Podstawowe kroki:
+
+1. generujemy dane wielkości `n`.
+
+1. czyścimy garbage collector (typowe dla pythona)
+
+1. dopiero wtedy rozpoczynamy monitorowanie pamięci.
+
+1. wykonujemy pierwszy pomiar pamięci.
+
+1. uruchamiamy algorytm.
+
+1. mierzymy pamięć jeszcze raz (od momentu dwa punkty wcześniej): obecnie oraz maksymalnie zajętą podczas monitorowania.
+
+
+ To pozwala na uzyskanie dwóch informacji:
+
+ - `retained_kb` to rozmiar pamięci, która dodatkowo została zalokowana w stosunku do stanu przed wykonaniem naszej operacji.
+
+ - `peak` odnosi się do maksymalnie zanotowanego zużycia.
+
+```{python}
+
+#  https://www.datacamp.com/tutorial/python-merge-sort-tutorial?utm_cid=23781701478&utm_aid=196565213035&utm_campaign=260417_1-ps-dscia~amx-tofu~python_2-b2c_3-europe_4-prc_5-na_6-na_7-le_8-pdsh-go_9-nb-e_10-na_11-na&utm_loc=1011435-&utm_mtd=p-c&utm_kw=python%20merge%20sort&utm_source=google&utm_medium=paid_search&utm_content=ps-dscia~europe-en~amx~tofu~tutorial~python&gad_source=1&gad_campaignid=23781701478&gclid=Cj0KCQiAofnYBhCxARIsANRuMWuK1m6Qq9NAMtKtJ5i2HJfX9agytDR-_30N1y4mFyPHN2WKPRUscsgaAiN7EALw_wcB
+
+def merge_sort(my_list):
+    if len(my_list) > 1: 
+        mid = len(my_list)//2
+        left_half = my_list[:mid]
+        right_half = my_list[mid:]
+       
+        merge_sort(left_half)
+        merge_sort(right_half)
+
+        i = j = k = 0
+ 
+        while i < len(left_half) and j < len(right_half):
+            if left_half[i] < right_half[j]:
+                my_list[k] = left_half[i]                
+                i += 1
+            else:
+                my_list[k] = right_half[j]
+                j += 1
+            k += 1
+     
+        while i < len(left_half):
+            my_list[k] = left_half[i]
+            i += 1
+            k += 1
+ 
+        while j < len(right_half):
+            my_list[k] = right_half[j]
+            j += 1
+            k += 1
+
+
+import gc
+import tracemalloc
+import random
+
+operation_memory_results = []
+
+for n in sizes:
+    lista= random.sample(range(0,n),n)
+
+    gc.collect()
+    tracemalloc.start()
+
+    before, _ = tracemalloc.get_traced_memory()
+    tracemalloc.reset_peak()
+    
+    niewazne= merge_sort(lista)
+
+    current, peak = tracemalloc.get_traced_memory()
+
+    operation_memory_results.append({
+        "dlugosc listy": n,
+        "retained_kb": (current - before) / 1024,
+        "peak_extra_kb": (peak - before) / 1024,
+    })
+
+    tracemalloc.stop()
+
+operation_memory_df = pd.DataFrame(operation_memory_results)
+operation_memory_df
+
+```
